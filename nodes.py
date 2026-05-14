@@ -228,14 +228,114 @@ class PromptRelayEncodeTimeline(io.ComfyNode):
         return io.NodeOutput(patched, conditioning)
 
 
+class PromptRelayEncodeInput(io.ComfyNode):
+    """API-friendly variant: all parameters are proper inputs for programmatic workflow generation."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="PromptRelayEncodeInput",
+            display_name="Prompt Relay Encode (Input)",
+            category="conditioning/prompt_relay",
+            description=(
+                "API-friendly Prompt Relay encoder. All parameters are exposed as inputs for programmatic use. "
+                "Supports two modes:\n"
+                "1. Direct mode: Provide local_prompts (pipe-separated) and segment_lengths (comma-separated) directly.\n"
+                "2. JSON mode: Provide segments_json with the full segment structure.\n"
+                "If segments_json is provided, it takes precedence over local_prompts/segment_lengths."
+            ),
+            inputs=[
+                io.Model.Input("model"),
+                io.Clip.Input("clip"),
+                io.Latent.Input("latent", tooltip="Empty latent video — dimensions are read from its shape."),
+                io.String.Input(
+                    "global_prompt", multiline=True, default="",
+                    tooltip="Conditions the entire video. Anchors persistent characters, objects, and scene context.",
+                ),
+                io.String.Input(
+                    "local_prompts", multiline=True, default="",
+                    tooltip="Ordered prompts for each temporal segment, separated by |. Example: 'prompt1 | prompt2 | prompt3'",
+                ),
+                io.String.Input(
+                    "segment_lengths", default="",
+                    tooltip="Comma-separated frame counts per segment. Example: '100, 100, 100'. Leave empty to auto-distribute evenly.",
+                ),
+                io.String.Input(
+                    "segments_json", multiline=True, default="", optional=True,
+                    tooltip=(
+                        "JSON array of segments. If provided, overrides local_prompts and segment_lengths. "
+                        "Format: [{\"prompt\": \"...\", \"length\": 100}, ...] or "
+                        "{\"segments\": [{\"prompt\": \"...\", \"length\": 100}, ...]}"
+                    ),
+                ),
+                io.Float.Input(
+                    "epsilon", default=1e-3, min=1e-6, max=0.99, step=1e-4,
+                    tooltip="Penalty decay parameter. Values below ~0.1 all produce sharp boundaries (paper default 0.001). For softer transitions, try 0.5 or higher.",
+                ),
+                RelayOptions.Input(
+                    "relay_options", optional=True,
+                    tooltip="Optional advanced per-stream tuning. Connect a Prompt Relay Advanced Options node.",
+                ),
+            ],
+            outputs=[
+                io.Model.Output(display_name="model"),
+                io.Conditioning.Output(display_name="positive"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, model, clip, latent, global_prompt, local_prompts, segment_lengths, segments_json=None, epsilon=1e-3, relay_options=None) -> io.NodeOutput:
+        import json
+
+        final_local_prompts = local_prompts
+        final_segment_lengths = segment_lengths
+
+        # If segments_json is provided and not empty, parse it and extract prompts/lengths
+        if segments_json and segments_json.strip():
+            try:
+                data = json.loads(segments_json)
+                
+                # Support both formats:
+                # 1. Direct array: [{"prompt": "...", "length": 100}, ...]
+                # 2. Object with segments key: {"segments": [...]}
+                if isinstance(data, list):
+                    segments = data
+                elif isinstance(data, dict) and "segments" in data:
+                    segments = data["segments"]
+                else:
+                    raise ValueError("segments_json must be an array or an object with 'segments' key")
+                
+                if segments:
+                    prompts = []
+                    lengths = []
+                    for seg in segments:
+                        prompt = seg.get("prompt", "")
+                        length = seg.get("length", 0)
+                        prompts.append(prompt)
+                        lengths.append(str(int(length)))
+                    
+                    final_local_prompts = " | ".join(prompts)
+                    final_segment_lengths = ", ".join(lengths)
+                    
+            except json.JSONDecodeError as e:
+                log.warning(f"[PromptRelayEncodeInput] Failed to parse segments_json: {e}, falling back to local_prompts/segment_lengths")
+
+        patched, conditioning = _encode_relay(
+            model, clip, latent, global_prompt, final_local_prompts, final_segment_lengths, epsilon, relay_options,
+        )
+        return io.NodeOutput(patched, conditioning)
+
+
 NODE_CLASS_MAPPINGS = {
     "PromptRelayEncode": PromptRelayEncode,
     "PromptRelayEncodeTimeline": PromptRelayEncodeTimeline,
+    "PromptRelayEncodeInput": PromptRelayEncodeInput,
     "PromptRelayAdvancedOptions": PromptRelayAdvancedOptions,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "PromptRelayEncode": "Prompt Relay Encode",
     "PromptRelayEncodeTimeline": "Prompt Relay Encode (Timeline)",
+    "PromptRelayEncodeInput": "Prompt Relay Encode (Input)",
     "PromptRelayAdvancedOptions": "Prompt Relay Advanced Options",
 }
