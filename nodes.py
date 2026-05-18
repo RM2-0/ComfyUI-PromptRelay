@@ -1,4 +1,6 @@
 import logging
+import re
+import json
 
 from comfy_api.latest import io
 
@@ -14,6 +16,234 @@ from .patches import detect_model_type, apply_patches
 from .advanced_options import PromptRelayAdvancedOptions, RelayOptions
 
 log = logging.getLogger(__name__)
+
+
+def _try_repair_json(text: str) -> str:
+    """尝试修复常见的 LLM 生成的 JSON 格式问题"""
+    s = text.strip()
+    
+    # 1. 移除 markdown 代码块包裹 (```json ... ``` 或 ``` ... ```)
+    if s.startswith("```"):
+        lines = s.split("\n")
+        if lines[0].startswith("```"):
+            lines = lines[1:]  # 移除开头的 ```json 或 ```
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]  # 移除结尾的 ```
+        s = "\n".join(lines).strip()
+    
+    # 2. 移除尾随逗号 (trailing commas): {"a": 1,} -> {"a": 1}
+    s = re.sub(r',(\s*[}\]])', r'\1', s)
+    
+    # 3. 尝试补全截断的 JSON (如果以 { 开头但没有正确闭合)
+    if s.startswith("{"):
+        open_braces = s.count("{")
+        close_braces = s.count("}")
+        if open_braces > close_braces:
+            s = s.rstrip()
+            # 移除末尾不完整的内容 (如截断的字符串)
+            # 尝试找到最后一个完整的 key-value 或数组元素
+            s += "}" * (open_braces - close_braces)
+    
+    # 4. 尝试补全截断的数组
+    if s.startswith("["):
+        open_brackets = s.count("[")
+        close_brackets = s.count("]")
+        if open_brackets > close_brackets:
+            s = s.rstrip()
+            s += "]" * (open_brackets - close_brackets)
+    
+    # 5. 处理单引号 -> 双引号 (某些 LLM 可能用单引号)
+    # 这个比较危险，只在字符串值外部替换
+    # 简单策略: 如果整体没有双引号但有单引号，尝试替换
+    if '"' not in s and "'" in s:
+        s = s.replace("'", '"')
+    
+    return s
+
+
+def _parse_text_fallback(text: str) -> tuple[str, list[str], list[int]]:
+    """
+    从纯文本提取 global_prompt 和 local_prompts (兜底解析)
+    
+    Returns:
+        (global_prompt, list_of_segment_prompts, list_of_segment_lengths)
+        lengths 可能为空列表，表示需要自动平均分配
+    """
+    text = text.strip()
+    if not text:
+        return "", [], []
+    
+    # 策略 1: 检测 "|" 分隔符 (与现有格式兼容)
+    if "|" in text:
+        parts = [p.strip() for p in text.split("|") if p.strip()]
+        if len(parts) >= 1:
+            # 第一部分可以作为 global_prompt，也可以作为第一个 segment
+            # 为了兼容性，全部作为 segments，global_prompt 用第一个
+            log.info("[PromptRelayEncodeInput] Fallback: detected pipe-separated format with %d segments", len(parts))
+            return parts[0], parts, []
+    
+    # 策略 2: 检测数字编号列表 (1. xxx, 2. xxx 或 1) xxx, 2) xxx)
+    numbered_pattern = re.compile(r'^\s*(\d+)[.\)]\s*(.+)$', re.MULTILINE)
+    numbered_matches = numbered_pattern.findall(text)
+    if len(numbered_matches) >= 2:
+        segments = [m[1].strip() for m in numbered_matches]
+        log.info("[PromptRelayEncodeInput] Fallback: detected numbered list with %d segments", len(segments))
+        # 尝试从文本开头提取 global_prompt (编号列表之前的内容)
+        first_num_pos = text.find(numbered_matches[0][0] + ".")
+        if first_num_pos < 0:
+            first_num_pos = text.find(numbered_matches[0][0] + ")")
+        global_part = text[:first_num_pos].strip() if first_num_pos > 0 else segments[0]
+        return global_part, segments, []
+    
+    # 策略 3: 按换行符分割的多行文本
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    if len(lines) >= 2:
+        # 检测是否有 "global:" 或 "global_prompt:" 等关键词
+        global_prompt = ""
+        segments = []
+        
+        for line in lines:
+            lower_line = line.lower()
+            if lower_line.startswith("global:") or lower_line.startswith("global_prompt:"):
+                global_prompt = line.split(":", 1)[1].strip()
+            elif lower_line.startswith("segment") and ":" in line:
+                # segment 1: xxx 或 segment: xxx
+                segments.append(line.split(":", 1)[1].strip())
+            elif lower_line.startswith("prompt") and ":" in line:
+                # prompt: xxx 或 prompt 1: xxx
+                segments.append(line.split(":", 1)[1].strip())
+            else:
+                # 普通行，作为 segment
+                segments.append(line)
+        
+        if segments:
+            if not global_prompt:
+                global_prompt = segments[0]
+            log.info("[PromptRelayEncodeInput] Fallback: detected multi-line format with %d segments", len(segments))
+            return global_prompt, segments, []
+    
+    # 策略 4: 单行文本，作为单一 segment
+    log.info("[PromptRelayEncodeInput] Fallback: using entire text as single segment")
+    return text, [text], []
+
+
+def _parse_prompt_config(prompt_config: str) -> tuple[str, str, str, float]:
+    """
+    多层解析 prompt_config，返回 (global_prompt, local_prompts, segment_lengths, epsilon)
+    
+    解析优先级:
+    1. 标准 JSON 解析
+    2. JSON 修复后解析
+    3. 文本解析兜底
+    4. 单一 prompt 兜底
+    """
+    if not prompt_config or not prompt_config.strip():
+        raise ValueError("[PromptRelayEncodeInput] prompt_config is required and cannot be empty")
+    
+    text = prompt_config.strip()
+    epsilon = 1e-3
+    
+    # ========== 第 1 层: 标准 JSON 解析 ==========
+    try:
+        data = json.loads(text)
+        log.info("[PromptRelayEncodeInput] Successfully parsed as standard JSON")
+        return _extract_from_json(data, epsilon)
+    except json.JSONDecodeError as e:
+        log.warning("[PromptRelayEncodeInput] Standard JSON parse failed: %s, trying repair...", e)
+    
+    # ========== 第 2 层: JSON 修复后解析 ==========
+    try:
+        repaired = _try_repair_json(text)
+        if repaired != text:
+            log.info("[PromptRelayEncodeInput] Attempting to parse repaired JSON...")
+        data = json.loads(repaired)
+        log.info("[PromptRelayEncodeInput] Successfully parsed repaired JSON")
+        return _extract_from_json(data, epsilon)
+    except json.JSONDecodeError as e:
+        log.warning("[PromptRelayEncodeInput] Repaired JSON parse failed: %s, trying text fallback...", e)
+    
+    # ========== 第 3 层: 文本解析兜底 ==========
+    global_prompt, segment_prompts, segment_lens = _parse_text_fallback(text)
+    
+    if segment_prompts:
+        local_prompts = " | ".join(segment_prompts)
+        segment_lengths = ", ".join(str(l) for l in segment_lens) if segment_lens else ""
+        log.info("[PromptRelayEncodeInput] Text fallback successful: global='%s...', %d segments",
+                 global_prompt[:50] if len(global_prompt) > 50 else global_prompt, 
+                 len(segment_prompts))
+        return global_prompt, local_prompts, segment_lengths, epsilon
+    
+    # ========== 第 4 层: 单一 prompt 兜底 ==========
+    log.warning("[PromptRelayEncodeInput] All parsing failed, using entire text as single segment")
+    return text, text, "", epsilon
+
+
+def _extract_from_json(data: dict, default_epsilon: float) -> tuple[str, str, str, float]:
+    """从解析后的 JSON 数据提取字段"""
+    epsilon = default_epsilon
+    
+    # 提取 global_prompt
+    global_prompt = data.get("global_prompt", "")
+    if not isinstance(global_prompt, str):
+        global_prompt = str(global_prompt) if global_prompt else ""
+    
+    # 提取 epsilon
+    if "epsilon" in data:
+        eps_val = data["epsilon"]
+        if isinstance(eps_val, (int, float)) and 1e-6 <= eps_val <= 0.99:
+            epsilon = float(eps_val)
+    
+    # 提取 segments
+    segments = data.get("segments", [])
+    if not isinstance(segments, list):
+        segments = []
+    
+    if segments:
+        prompts = []
+        lengths = []
+        for i, seg in enumerate(segments):
+            if isinstance(seg, dict):
+                prompt = seg.get("prompt", "")
+                length = seg.get("length", 0)
+            elif isinstance(seg, str):
+                # 兼容简化格式: segments 是字符串数组
+                prompt = seg
+                length = 0
+            else:
+                log.warning("[PromptRelayEncodeInput] Skipping invalid segment at index %d: %s", i, type(seg))
+                continue
+            
+            if not isinstance(prompt, str):
+                prompt = str(prompt) if prompt else ""
+            
+            prompts.append(prompt)
+            try:
+                lengths.append(str(int(length)))
+            except (ValueError, TypeError):
+                lengths.append("0")
+        
+        local_prompts = " | ".join(prompts)
+        # 如果所有 length 都是 0，则留空让系统自动分配
+        if all(l == "0" for l in lengths):
+            segment_lengths = ""
+        else:
+            segment_lengths = ", ".join(lengths)
+        
+        return global_prompt, local_prompts, segment_lengths, epsilon
+    
+    # 没有 segments，检查是否有其他可用字段
+    # 兼容旧格式: local_prompts 和 segment_lengths 直接作为字段
+    if "local_prompts" in data:
+        local_prompts = data.get("local_prompts", "")
+        segment_lengths = data.get("segment_lengths", "")
+        if not isinstance(local_prompts, str):
+            local_prompts = str(local_prompts) if local_prompts else ""
+        if not isinstance(segment_lengths, str):
+            segment_lengths = str(segment_lengths) if segment_lengths else ""
+        return global_prompt, local_prompts, segment_lengths, epsilon
+    
+    # 没有有效数据
+    raise ValueError("[PromptRelayEncodeInput] No valid segments found in JSON")
 
 
 def _convert_to_latent_lengths(pixel_lengths, temporal_stride, latent_frames):
@@ -229,7 +459,7 @@ class PromptRelayEncodeTimeline(io.ComfyNode):
 
 
 class PromptRelayEncodeInput(io.ComfyNode):
-    """API-friendly variant: all prompt parameters in a single JSON field for easy programmatic use."""
+    """API-friendly variant with robust parsing: supports JSON, repaired JSON, and text fallback."""
 
     @classmethod
     def define_schema(cls):
@@ -238,16 +468,22 @@ class PromptRelayEncodeInput(io.ComfyNode):
             display_name="Prompt Relay Encode (Input)",
             category="conditioning/prompt_relay",
             description=(
-                "API-friendly Prompt Relay encoder. All prompt parameters are combined in a single JSON field.\n\n"
-                "prompt_config JSON format:\n"
+                "API-friendly Prompt Relay encoder with robust LLM-generated content parsing.\n\n"
+                "Parsing priority:\n"
+                "1. Standard JSON\n"
+                "2. Repaired JSON (fixes markdown blocks, trailing commas, truncation)\n"
+                "3. Text fallback (pipe-separated, numbered lists, multi-line)\n"
+                "4. Single prompt fallback\n\n"
+                "Recommended JSON format:\n"
                 "{\n"
                 '  "global_prompt": "Global scene description",\n'
                 '  "segments": [\n'
-                '    {"prompt": "Segment 1 description", "length": 100},\n'
-                '    {"prompt": "Segment 2 description", "length": 100}\n'
+                '    {"prompt": "Segment 1", "length": 100},\n'
+                '    {"prompt": "Segment 2", "length": 100}\n'
                 "  ],\n"
-                '  "epsilon": 0.001  // optional, defaults to 0.001\n'
-                "}"
+                '  "epsilon": 0.001\n'
+                "}\n\n"
+                "Also accepts: pipe-separated text, numbered lists, or plain text."
             ),
             inputs=[
                 io.Model.Input("model"),
@@ -256,11 +492,13 @@ class PromptRelayEncodeInput(io.ComfyNode):
                 io.String.Input(
                     "prompt_config", multiline=True, default="",
                     tooltip=(
-                        "JSON configuration containing global_prompt and segments.\n"
-                        "Format: {\"global_prompt\": \"...\", \"segments\": [{\"prompt\": \"...\", \"length\": 100}, ...], \"epsilon\": 0.001}\n"
-                        "- global_prompt: Conditions the entire video\n"
-                        "- segments: Array of {prompt, length} objects for each temporal segment\n"
-                        "- epsilon: Optional, penalty decay parameter (default 0.001)"
+                        "Prompt configuration (JSON preferred, text fallback supported).\n\n"
+                        "JSON format: {\"global_prompt\": \"...\", \"segments\": [{\"prompt\": \"...\", \"length\": 100}, ...]}\n\n"
+                        "Text fallback formats:\n"
+                        "- Pipe-separated: prompt1 | prompt2 | prompt3\n"
+                        "- Numbered list: 1. prompt1\\n2. prompt2\n"
+                        "- Multi-line: one prompt per line\n\n"
+                        "Length is auto-distributed evenly if not specified."
                     ),
                 ),
                 RelayOptions.Input(
@@ -276,51 +514,11 @@ class PromptRelayEncodeInput(io.ComfyNode):
 
     @classmethod
     def execute(cls, model, clip, latent, prompt_config, relay_options=None) -> io.NodeOutput:
-        import json
-
-        # Default values
-        global_prompt = ""
-        local_prompts = ""
-        segment_lengths = ""
-        epsilon = 1e-3
-
-        # Parse prompt_config JSON
-        if prompt_config and prompt_config.strip():
-            try:
-                data = json.loads(prompt_config)
-                
-                # Extract global_prompt
-                global_prompt = data.get("global_prompt", "")
-                
-                # Extract epsilon if provided
-                if "epsilon" in data:
-                    eps_val = data["epsilon"]
-                    if isinstance(eps_val, (int, float)) and 1e-6 <= eps_val <= 0.99:
-                        epsilon = eps_val
-                
-                # Extract segments
-                segments = data.get("segments", [])
-                if segments:
-                    prompts = []
-                    lengths = []
-                    for seg in segments:
-                        prompt = seg.get("prompt", "")
-                        length = seg.get("length", 0)
-                        prompts.append(prompt)
-                        lengths.append(str(int(length)))
-                    
-                    local_prompts = " | ".join(prompts)
-                    segment_lengths = ", ".join(lengths)
-                    
-            except json.JSONDecodeError as e:
-                raise ValueError(f"[PromptRelayEncodeInput] Invalid prompt_config JSON: {e}")
-            except Exception as e:
-                raise ValueError(f"[PromptRelayEncodeInput] Error parsing prompt_config: {e}")
-        else:
-            raise ValueError("[PromptRelayEncodeInput] prompt_config is required and cannot be empty")
+        # 使用多层解析逻辑，支持 JSON 修复和文本兜底
+        global_prompt, local_prompts, segment_lengths, epsilon = _parse_prompt_config(prompt_config)
 
         if not local_prompts:
-            raise ValueError("[PromptRelayEncodeInput] At least one segment is required in prompt_config.segments")
+            raise ValueError("[PromptRelayEncodeInput] At least one segment is required in prompt_config")
 
         patched, conditioning = _encode_relay(
             model, clip, latent, global_prompt, local_prompts, segment_lengths, epsilon, relay_options,
